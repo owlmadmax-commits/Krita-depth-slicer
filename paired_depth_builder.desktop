@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Service
+ServiceTypes=Krita/PythonPlugin
+X-KDE-Library=paired_depth_builder
+X-Python-2-Compatible=false
+Name=Paired Depth KRA Builder
+Comment=Build an editable Krita document from artwork and depth-map images.
