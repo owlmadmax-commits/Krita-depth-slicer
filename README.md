@@ -4,6 +4,8 @@ A Krita Python plugin that turns artwork and grayscale depth maps into editable
 native Krita documents (`.kra`). Use paired images for a quick near/middle/far
 split, or a layer manifest to import parts and interactively extract depth
 ranges one group at a time.
+Created as a continuation of [this](https://github.com/shitagaki-lab/see-through) AI pipeline, which provides decent results from the box but for the sake of creation ready to rig v-tuber style avatars amount of layers is not sufficient.
+So the goal was to use depth masks that is generated and use them for further separation of art to smaller layers, and fill the gaps with [this](https://github.com/Acly/krita-ai-diffusion) AI tool
 
 ## Features
 
