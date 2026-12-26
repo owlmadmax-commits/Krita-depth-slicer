@@ -12,6 +12,7 @@ try:
     from PyQt6.QtGui import QCursor, QImage, QPainter
     from PyQt6.QtWidgets import (
         QApplication,
+        QCheckBox,
         QComboBox,
         QDialog,
         QDialogButtonBox,
@@ -32,6 +33,7 @@ except ImportError:
     from PyQt5.QtGui import QCursor, QImage, QPainter
     from PyQt5.QtWidgets import (
         QApplication,
+        QCheckBox,
         QComboBox,
         QDialog,
         QDialogButtonBox,
@@ -157,7 +159,267 @@ def _discover_pairs(folder):
             "No matching image pairs were found. Each depth map must have the "
             "same filename as its artwork with '_depth' before the extension."
         )
+    pairs.reverse()
     return pairs
+
+
+def _slicer_records_from_document(document):
+    records = []
+    names = set()
+    required_names = {
+        "Remaining Artwork",
+        "Depth Map",
+    }
+    for group in document.rootNode().childNodes():
+        children = group.childNodes()
+        child_names = [child.name() for child in children]
+        if not all(child_names.count(name) == 1 for name in required_names):
+            continue
+        name = group.name()
+        if name in names:
+            raise ValueError(
+                "The document contains multiple slicer groups named '{}'."
+                .format(name)
+            )
+        names.add(name)
+        records.append((None, None, name, None, None, None, None))
+    return records
+
+
+def _legacy_slicer_groups(document):
+    legacy_groups = []
+    for group in document.rootNode().childNodes():
+        children = group.childNodes()
+        named = {}
+        for child in children:
+            named.setdefault(child.name(), []).append(child)
+        depth_nodes = named.get("Depth Map", [])
+        source_nodes = named.get("Original", []) + named.get(
+            "Original Artwork", []
+        )
+        band_nodes = [
+            named[name][0]
+            for name in ("Near", "Middle", "Far")
+            if len(named.get(name, [])) == 1
+        ]
+        if (
+            len(depth_nodes) == 1
+            and len(source_nodes) == 1
+            and len(band_nodes) == 3
+            and all(
+                len(named.get(name, [])) == 1
+                for name in ("Near", "Middle", "Far")
+            )
+            and "Remaining Artwork" not in named
+            and all(
+                node.type() == "paintlayer"
+                for node in (depth_nodes[0], source_nodes[0]) + tuple(band_nodes)
+            )
+        ):
+            legacy_groups.append(
+                {
+                    "group": group,
+                    "source_node": source_nodes[0],
+                    "depth_node": depth_nodes[0],
+                    "band_nodes": band_nodes,
+                }
+            )
+    return legacy_groups
+
+
+def _document_paint_layers(document):
+    layers = []
+
+    def visit(parent, prefix):
+        for node in parent.childNodes():
+            path = "{}/{}".format(prefix, node.name()) if prefix else node.name()
+            if node.type() == "grouplayer":
+                visit(node, path)
+            elif node.type() == "paintlayer":
+                layers.append((node, path))
+
+    visit(document.rootNode(), "")
+    return layers
+
+
+def _copy_projection_as_rgba_u8(document, source_node, name):
+    if source_node.type() != "paintlayer":
+        raise ValueError(
+            "Layer '{}' is not a paint layer and cannot be prepared for slicing."
+            .format(source_node.name())
+        )
+    duplicate = source_node.duplicate()
+    if duplicate is None:
+        raise RuntimeError(
+            "Krita could not duplicate layer '{}'.".format(source_node.name())
+        )
+    profiles = Krita.instance().profiles("RGBA", "U8")
+    profile = document.colorProfile()
+    if profile not in profiles:
+        profile = source_node.colorProfile()
+    if profile not in profiles:
+        if not profiles:
+            raise RuntimeError("Krita has no RGBA/U8 color profile available.")
+        profile = profiles[0]
+    if (
+        duplicate.colorModel() != "RGBA"
+        or duplicate.colorDepth() != "U8"
+        or duplicate.colorProfile() != profile
+    ):
+        if not duplicate.setColorSpace("RGBA", "U8", profile):
+            raise RuntimeError(
+                "Krita could not convert '{}' to RGBA/U8.".format(
+                    source_node.name()
+                )
+            )
+    width = document.width()
+    height = document.height()
+    pixels = bytes(duplicate.projectionPixelData(0, 0, width, height))
+    if len(pixels) != width * height * 4:
+        raise RuntimeError(
+            "Krita could not read full-canvas pixels from layer '{}'."
+            .format(source_node.name())
+        )
+
+    normalized = document.createNode(name, "paintlayer")
+    if normalized is None:
+        raise RuntimeError("Krita could not create the '{}' layer.".format(name))
+    if (
+        normalized.colorModel() != "RGBA"
+        or normalized.colorDepth() != "U8"
+        or normalized.colorProfile() != profile
+    ):
+        if not normalized.setColorSpace("RGBA", "U8", profile):
+            raise RuntimeError("Krita could not create an RGBA/U8 layer.")
+    if not normalized.setPixelData(pixels, 0, 0, width, height):
+        raise RuntimeError(
+            "Krita could not write normalized pixels to '{}'.".format(name)
+        )
+    return normalized
+
+
+def _unique_child_name(group, base_name):
+    child_names = {child.name() for child in group.childNodes()}
+    candidate = base_name
+    suffix = 2
+    while candidate in child_names:
+        candidate = "{} {}".format(base_name, suffix)
+        suffix += 1
+    return candidate
+
+
+def _add_slicer_layers(document, group, source_node, depth_node, created):
+    remaining = _copy_projection_as_rgba_u8(
+        document, source_node, "Remaining Artwork"
+    )
+    depth_map = _copy_projection_as_rgba_u8(document, depth_node, "Depth Map")
+    for node in (depth_map, remaining):
+        if not group.addChildNode(node, None):
+            raise RuntimeError(
+                "Krita could not add slicer layers to '{}'.".format(group.name())
+            )
+        created.append((group, node))
+    remaining.setVisible(True)
+    depth_map.setVisible(False)
+    source_node.setVisible(False)
+    depth_node.setVisible(False)
+    group.setVisible(True)
+
+
+def _prepare_mapped_groups(document, mappings):
+    root = document.rootNode()
+    created = []
+    created_groups = []
+    original_visibility = []
+    try:
+        for target, source_node, depth_node in mappings:
+            if source_node == depth_node:
+                raise ValueError("Artwork and depth map must be different layers.")
+            if not any(node == source_node for node, _visible in original_visibility):
+                original_visibility.append((source_node, source_node.visible()))
+            if not any(node == depth_node for node, _visible in original_visibility):
+                original_visibility.append((depth_node, depth_node.visible()))
+
+            if target == root:
+                group_name = _unique_child_name(
+                    root, "{} - Depth Slicer".format(source_node.name())
+                )
+                group = document.createNode(group_name, "grouplayer")
+                if group is None or not root.addChildNode(group, None):
+                    raise RuntimeError(
+                        "Krita could not create a group for '{}'.".format(
+                            source_node.name()
+                        )
+                    )
+                created_groups.append(group)
+            else:
+                group = target
+                if not any(
+                    node == group for node, _visible in original_visibility
+                ):
+                    original_visibility.append((group, group.visible()))
+
+            if {child.name() for child in group.childNodes()} & {
+                "Remaining Artwork",
+                "Depth Map",
+            }:
+                raise ValueError(
+                    "Destination group '{}' already contains slicer layers."
+                    .format(group.name())
+                )
+            _add_slicer_layers(
+                document, group, source_node, depth_node, created
+            )
+    except (RuntimeError, ValueError):
+        for parent, node in reversed(created):
+            parent.removeChildNode(node)
+        for group in reversed(created_groups):
+            root.removeChildNode(group)
+        for node, visible in original_visibility:
+            node.setVisible(visible)
+        document.refreshProjection()
+        raise
+    document.refreshProjection()
+
+
+def _prepare_legacy_groups(document, legacy_groups):
+    created = []
+    original_names = []
+    original_visibility = []
+    try:
+        for item in legacy_groups:
+            group = item["group"]
+            source_node = item["source_node"]
+            depth_node = item["depth_node"]
+            band_nodes = item["band_nodes"]
+            if not any(
+                node == group for node, _visible in original_visibility
+            ):
+                original_visibility.append((group, group.visible()))
+            for node in (source_node, depth_node) + tuple(band_nodes):
+                if not any(saved == node for saved, _visible in original_visibility):
+                    original_visibility.append((node, node.visible()))
+
+            _add_slicer_layers(
+                document, group, source_node, depth_node, created
+            )
+            original_name = depth_node.name()
+            original_names.append((depth_node, original_name))
+            depth_node.setName(
+                _unique_child_name(group, "Depth Map (Original)")
+            )
+            for band_node in band_nodes:
+                band_node.setVisible(False)
+    except (RuntimeError, ValueError):
+        for parent, node in reversed(created):
+            parent.removeChildNode(node)
+        for node, name in original_names:
+            node.setName(name)
+        for node, visible in original_visibility:
+            node.setVisible(visible)
+        document.refreshProjection()
+        raise
+    document.refreshProjection()
 
 
 def _read_layer_manifest(manifest_path):
@@ -646,12 +908,18 @@ def _build_ora(
 class DepthSettingsDialog(QDialog):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Depth band settings")
+        self.setWindowTitle("Paired image build options")
         layout = QVBoxLayout(self)
+        self.interactive_slicing = QCheckBox(
+            "Open the interactive Depth Range Slicer"
+        )
+        self.interactive_slicing.setChecked(True)
+        self.interactive_slicing.toggled.connect(self._set_band_controls_enabled)
+        layout.addWidget(self.interactive_slicing)
         layout.addWidget(
             QLabel(
-                "Black is near and white is far. Values below/above the middle "
-                "band become Near/Far layers."
+                "Interactive mode is recommended for paired images without a "
+                "JSON manifest. Uncheck it to create fixed Near/Middle/Far layers."
             )
         )
 
@@ -665,6 +933,7 @@ class DepthSettingsDialog(QDialog):
         form.addRow("Middle gray value:", self.midpoint)
         form.addRow("Middle band width:", self.band_width)
         layout.addLayout(form)
+        self._set_band_controls_enabled(self.interactive_slicing.isChecked())
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok
@@ -675,6 +944,160 @@ class DepthSettingsDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def _set_band_controls_enabled(self, interactive):
+        self.midpoint.setEnabled(not interactive)
+        self.band_width.setEnabled(not interactive)
+
+
+class ColdStartSetupDialog(QDialog):
+    def __init__(self, document):
+        super().__init__(QApplication.activeWindow())
+        self.setWindowTitle("Prepare document for depth slicing")
+        self._document_root = document.rootNode()
+        self._layers = _document_paint_layers(document)
+        self._rows = []
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(
+            QLabel(
+                "Map each artwork paint layer to its depth map. A new top-level "
+                "group will be created automatically for every pair. Preparation "
+                "adds normalized copies, hides the selected inputs, and preserves "
+                "their original pixels. You can undo the changes in Krita."
+            )
+        )
+        self._rows_layout = QVBoxLayout()
+        layout.addLayout(self._rows_layout)
+        add_row_button = QPushButton("Add another artwork/depth pair")
+        add_row_button.clicked.connect(self._add_row)
+        layout.addWidget(add_row_button)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+            if hasattr(QDialogButtonBox, "StandardButton")
+            else QDialogButtonBox.Ok | QDialogButtonBox.Cancel
+        )
+        buttons.button(
+            QDialogButtonBox.StandardButton.Ok
+            if hasattr(QDialogButtonBox, "StandardButton")
+            else QDialogButtonBox.Ok
+        ).setText("Prepare and Open Slicer")
+        buttons.accepted.connect(self._accept_mappings)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self._add_row()
+
+    def _add_row(self):
+        row_widget = QWidget(self)
+        row_layout = QHBoxLayout(row_widget)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        source_combo = QComboBox(row_widget)
+        depth_combo = QComboBox(row_widget)
+        source_combo.addItem("Select artwork layer", None)
+        depth_combo.addItem("Select depth-map layer", None)
+        row_layout.addWidget(source_combo)
+        row_layout.addWidget(depth_combo)
+        source_combo.currentIndexChanged.connect(self._refresh_layer_choices)
+        depth_combo.currentIndexChanged.connect(self._refresh_layer_choices)
+        remove_button = QPushButton("Remove")
+        remove_button.clicked.connect(
+            lambda _checked=False, widget=row_widget: self._remove_row(widget)
+        )
+        row_layout.addWidget(remove_button)
+        self._rows_layout.addWidget(row_widget)
+        self._rows.append(
+            {
+                "widget": row_widget,
+                "source": source_combo,
+                "depth": depth_combo,
+            }
+        )
+        self._refresh_layer_choices()
+
+    def _refresh_layer_choices(self, _index=None):
+        selected = [
+            {
+                role: row[role].itemData(row[role].currentIndex())
+                for role in ("source", "depth")
+            }
+            for row in self._rows
+        ]
+        placeholders = {
+            "source": "Select artwork layer",
+            "depth": "Select depth-map layer",
+        }
+        for row_index, row in enumerate(self._rows):
+            for role in ("source", "depth"):
+                combo = row[role]
+                current = selected[row_index][role]
+                unavailable = [
+                    selected[other_index][other_role]
+                    for other_index in range(len(self._rows))
+                    for other_role in ("source", "depth")
+                    if (other_index != row_index or other_role != role)
+                    and selected[other_index][other_role] is not None
+                ]
+                was_blocked = combo.blockSignals(True)
+                combo.clear()
+                combo.addItem(placeholders[role], None)
+                for node, label in self._layers:
+                    if node == current or not any(
+                        node == used_node for used_node in unavailable
+                    ):
+                        combo.addItem(label, node)
+                if current is not None:
+                    current_index = next(
+                        (
+                            index
+                            for index in range(combo.count())
+                            if combo.itemData(index) == current
+                        ),
+                        -1,
+                    )
+                    if current_index >= 0:
+                        combo.setCurrentIndex(current_index)
+                combo.blockSignals(was_blocked)
+
+    def _remove_row(self, row_widget):
+        if len(self._rows) <= 1:
+            return
+        row = next(item for item in self._rows if item["widget"] is row_widget)
+        self._rows.remove(row)
+        self._rows_layout.removeWidget(row_widget)
+        row_widget.deleteLater()
+        self._refresh_layer_choices()
+
+    def mappings(self):
+        result = []
+        inputs = []
+        for row in self._rows:
+            source = row["source"].itemData(row["source"].currentIndex())
+            depth = row["depth"].itemData(row["depth"].currentIndex())
+            if source is None or depth is None:
+                raise ValueError(
+                    "Choose an artwork layer and a depth-map layer for every row."
+                )
+            if source == depth:
+                raise ValueError(
+                    "An artwork layer and its depth map must be different layers."
+                )
+            if any(source == previous or depth == previous for previous in inputs):
+                raise ValueError(
+                    "A paint layer cannot be used in more than one mapping."
+                )
+            inputs.extend((source, depth))
+            result.append((self._document_root, source, depth))
+        return result
+
+    def _accept_mappings(self):
+        try:
+            self.mappings()
+        except ValueError as error:
+            QMessageBox.warning(self, "Depth Range Slicer", str(error))
+            return
+        self.accept()
 
 
 class DepthSlicerDialog(QDialog):
@@ -695,7 +1118,7 @@ class DepthSlicerDialog(QDialog):
 
         for record in records:
             source_path, depth_path, name = record[:3]
-            bounds = record[6]
+            bounds = record[6] if len(record) > 6 else None
             group = next(
                 (node for node in root_groups if node.name() == name),
                 None,
@@ -716,7 +1139,7 @@ class DepthSlicerDialog(QDialog):
                 (node for node in children if node.name() == "Original Artwork (Backup)"),
                 None,
             )
-            if source_node is None or depth_node is None or backup_node is None:
+            if source_node is None or depth_node is None:
                 raise RuntimeError(
                     "Imported group '{}' is missing an expected artwork/depth layer."
                     .format(name)
@@ -933,6 +1356,7 @@ class DepthSlicerDialog(QDialog):
         self.group_selector.currentIndexChanged.connect(
             self._prepare_active_group
         )
+        self._capture_visibility()
         self._prepare_active_group()
         self._update_global_button_labels()
 
@@ -1041,7 +1465,7 @@ class DepthSlicerDialog(QDialog):
                 (node for node in children if node.name() == "Original Artwork (Backup)"),
                 None,
             )
-            if source_node is None or depth_node is None or backup_node is None:
+            if source_node is None or depth_node is None:
                 raise RuntimeError(
                     "Group '{}' is missing an expected artwork/depth layer.".format(
                         entry["name"]
@@ -1077,28 +1501,39 @@ class DepthSlicerDialog(QDialog):
 
     def _load_active_images(self, entry):
         if entry["images"] is None:
-            source = _load_image(entry["source_path"])
-            depth = _load_image(entry["depth_path"])
             canvas_width = self.document.width()
             canvas_height = self.document.height()
-            source_position = _manifest_position(
-                source,
-                canvas_width,
-                canvas_height,
-                entry["bounds"],
-                entry["name"],
-            )
-            depth_position = _manifest_position(
-                depth,
-                canvas_width,
-                canvas_height,
-                entry["bounds"],
-                "{} depth map".format(entry["name"]),
-            )
-            entry["images"] = (
-                _canvas_image(source, canvas_width, canvas_height, source_position),
-                _canvas_image(depth, canvas_width, canvas_height, depth_position),
-            )
+            pixels_by_node = []
+            for node, label in (
+                (entry["source_node"], "Remaining Artwork"),
+                (entry["depth_node"], "Depth Map"),
+            ):
+                if node.colorModel() != "RGBA" or node.colorDepth() != "U8":
+                    raise RuntimeError(
+                        "{} in group '{}' must be RGBA/U8.".format(
+                            label, entry["name"]
+                        )
+                    )
+                pixels_by_node.append(
+                    bytes(
+                        node.pixelData(
+                            0, 0, canvas_width, canvas_height
+                        )
+                    )
+                )
+            source_data, depth_data = pixels_by_node
+            expected_size = canvas_width * canvas_height * 4
+            if len(source_data) != expected_size or len(depth_data) != expected_size:
+                raise RuntimeError(
+                    "Krita could not read full-canvas RGBA/U8 data from group "
+                    "'{}'.".format(entry["name"])
+                )
+            images = []
+            for pixels in (source_data, depth_data):
+                image = QImage(canvas_width, canvas_height, RGBA8888)
+                _set_image_bytes(image, pixels)
+                images.append(image)
+            entry["images"] = tuple(images)
         return entry["images"]
 
     def _clear_selection(self):
@@ -1246,6 +1681,8 @@ class DepthSlicerDialog(QDialog):
             return
         self._set_sampling_armed(False)
         self._clear_selection()
+        for root_node in self.document.rootNode().childNodes():
+            root_node.setVisible(root_node == entry["group"])
         for other in self._entries:
             other["group"].setVisible(other is entry)
             for child in other["group"].childNodes():
@@ -1343,7 +1780,7 @@ class DepthSlicerDialog(QDialog):
         y = int(math.floor(self._canvas_position[1]))
         try:
             depth_image = self._load_active_images(entry)[1]
-        except (OSError, ValueError) as error:
+        except (OSError, RuntimeError, ValueError) as error:
             self._set_sampling_armed(False)
             QMessageBox.critical(self, "Depth Range Slicer", str(error))
             return False
@@ -1556,10 +1993,18 @@ class DepthSlicerDialog(QDialog):
             )
         for entry in entries_to_show:
             for child in entry["group"].childNodes():
-                child.setVisible(
-                    child != entry["depth_node"]
-                    and child != entry["backup_node"]
-                )
+                if child == entry["depth_node"] or child == entry["backup_node"]:
+                    child.setVisible(False)
+                elif (
+                    child == entry["source_node"]
+                    or (
+                        child.name().startswith("Depth ")
+                        and child.name() != "Depth Map"
+                    )
+                ):
+                    child.setVisible(True)
+                else:
+                    child.setVisible(self._initial_visibility(child))
         if not used_stack_selection:
             self.document.setActiveNode(entries_to_show[0]["source_node"])
         self.document.refreshProjection()
@@ -1572,20 +2017,25 @@ class DepthSlicerDialog(QDialog):
     def _restore_group_visibility(self):
         self._set_sampling_armed(False)
         self._clear_selection()
-        for entry in self._entries:
-            entry["group"].setVisible(True)
-            for child in entry["group"].childNodes():
-                child.setVisible(
-                    child != entry["depth_node"] and child != entry["backup_node"]
-                )
-        self.document.setActiveNode(self._active_entry()["source_node"])
+        for node, visible in self._visibility_snapshot:
+            node.setVisible(visible)
         self.document.refreshProjection()
         self._update_global_button_labels()
-        self.status.setText(
-            "All artwork groups are visible; depth maps are hidden."
-        )
+        self.status.setText("Restored the layer visibility from before slicing.")
+
+    def _capture_visibility(self):
+        self._visibility_snapshot = [
+            (node, node.visible()) for node in self._all_nodes()
+        ]
+
+    def _initial_visibility(self, node):
+        for saved_node, visible in self._visibility_snapshot:
+            if saved_node == node:
+                return visible
+        return node.visible()
 
     def closeEvent(self, event):
+        self._levels_preview_timer.stop()
         self._set_sampling_armed(False)
         self._restore_group_visibility()
         event.accept()
@@ -1612,6 +2062,12 @@ class PairedDepthBuilder(Extension):
             "tools/scripts",
         )
         manifest_action.triggered.connect(self.run_manifest)
+        slicer_action = window.createAction(
+            "openDepthRangeSlicer",
+            "Open Depth Range Slicer for Active Document",
+            "tools/scripts",
+        )
+        slicer_action.triggered.connect(self.open_slicer_for_active_document)
 
     def run(self, _checked=False):
         folder = QFileDialog.getExistingDirectory(
@@ -1646,6 +2102,7 @@ class PairedDepthBuilder(Extension):
             output_path += ".kra"
 
         try:
+            interactive_slicing = settings.interactive_slicing.isChecked()
             canvas_width = 1
             canvas_height = 1
             for source_path, depth_path, _group_name in pairs:
@@ -1663,6 +2120,7 @@ class PairedDepthBuilder(Extension):
                     settings.midpoint.value(),
                     settings.band_width.value(),
                     ora_path,
+                    interactive_slicing=interactive_slicing,
                 )
                 document = Krita.instance().openDocument(ora_path)
                 if document is None:
@@ -1671,13 +2129,23 @@ class PairedDepthBuilder(Extension):
                     raise RuntimeError("Krita could not save the KRA document.")
                 _activate_document(document)
 
-            QMessageBox.information(
-                None,
-                "Paired Depth KRA Builder",
-                "Created native Krita document with {} image pair(s):\n{}".format(
-                    len(pairs), output_path
-                ),
-            )
+            if interactive_slicing:
+                self._close_slicer_for_document(document)
+                QMessageBox.information(
+                    None,
+                    "Paired Depth KRA Builder",
+                    "Created native Krita document with {} image pair(s). "
+                    "Use the Depth Range Slicer to separate each group:\n{}"
+                    .format(len(pairs), output_path),
+                )
+                self._show_slicer(document, pairs)
+            else:
+                QMessageBox.information(
+                    None,
+                    "Paired Depth KRA Builder",
+                    "Created native Krita document with {} image pair(s):\n{}"
+                    .format(len(pairs), output_path),
+                )
         except (OSError, RuntimeError, ValueError) as error:
             QMessageBox.critical(None, "Paired Depth KRA Builder", str(error))
 
@@ -1728,9 +2196,7 @@ class PairedDepthBuilder(Extension):
                     raise RuntimeError("Krita could not save the KRA document.")
                 _activate_document(document)
 
-            if self._slicer_dialog is not None:
-                self._slicer_dialog.close()
-                self._slicer_dialog = None
+            self._close_slicer_for_document(document)
             QMessageBox.information(
                 None,
                 "Paired Depth KRA Builder",
@@ -1739,14 +2205,114 @@ class PairedDepthBuilder(Extension):
                     len(records), output_path
                 ),
             )
-            self._slicer_dialog = DepthSlicerDialog(
-                document,
-                records,
-                QApplication.activeWindow(),
-            )
-            self._slicer_dialog.show()
+            self._show_slicer(document, records)
         except (OSError, RuntimeError, ValueError) as error:
             QMessageBox.critical(None, "Paired Depth KRA Builder", str(error))
+
+    def open_slicer_for_active_document(self, _checked=False):
+        document = Krita.instance().activeDocument()
+        if document is None:
+            QMessageBox.warning(
+                None,
+                "Depth Range Slicer",
+                "Open a Krita document before opening the slicer.",
+            )
+            return
+        try:
+            records = _slicer_records_from_document(document)
+        except ValueError as error:
+            QMessageBox.warning(None, "Depth Range Slicer", str(error))
+            return
+        if records:
+            self._show_slicer(document, records)
+            return
+
+        legacy_groups = _legacy_slicer_groups(document)
+        if legacy_groups:
+            yes_button = (
+                QMessageBox.StandardButton.Yes
+                if hasattr(QMessageBox, "StandardButton")
+                else QMessageBox.Yes
+            )
+            no_button = (
+                QMessageBox.StandardButton.No
+                if hasattr(QMessageBox, "StandardButton")
+                else QMessageBox.No
+            )
+            answer = QMessageBox.question(
+                None,
+                "Prepare older depth-band document",
+                "Found {} group(s) with Depth Map, Original, and fixed depth "
+                "bands. The slicer will add Remaining Artwork copies, preserve "
+                "the original layers, and hide the old band layers. Continue?"
+                .format(len(legacy_groups)),
+                yes_button | no_button,
+                no_button,
+            )
+            if answer != yes_button:
+                return
+            try:
+                _prepare_legacy_groups(document, legacy_groups)
+                self._show_slicer(
+                    document, _slicer_records_from_document(document)
+                )
+            except (RuntimeError, ValueError) as error:
+                QMessageBox.critical(None, "Depth Range Slicer", str(error))
+            return
+
+        layers = _document_paint_layers(document)
+        if len(layers) < 2:
+            QMessageBox.warning(
+                None,
+                "Depth Range Slicer",
+                "This document has fewer than two paint layers to map. Add an "
+                "artwork layer and a grayscale depth-map layer, then try again.",
+            )
+            return
+        dialog = ColdStartSetupDialog(document)
+        execute = dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
+        if not execute:
+            return
+        try:
+            _prepare_mapped_groups(document, dialog.mappings())
+            self._show_slicer(
+                document, _slicer_records_from_document(document)
+            )
+        except (RuntimeError, ValueError) as error:
+            QMessageBox.critical(None, "Depth Range Slicer", str(error))
+
+    def _show_slicer(self, document, records):
+        if self._slicer_dialog is not None:
+            if (
+                self._slicer_dialog.document is document
+                or _same_document_file(self._slicer_dialog.document, document)
+            ):
+                if not self._slicer_dialog.isVisible():
+                    self._slicer_dialog._capture_visibility()
+                    self._slicer_dialog.show()
+                    self._slicer_dialog._prepare_active_group()
+                self._slicer_dialog.raise_()
+                self._slicer_dialog.activateWindow()
+                return
+            self._close_slicer_for_document(document)
+
+        self._slicer_dialog = DepthSlicerDialog(
+            document,
+            records,
+            QApplication.activeWindow(),
+        )
+        self._slicer_dialog.show()
+
+    def _close_slicer_for_document(self, document):
+        if self._slicer_dialog is None:
+            return
+        if (
+            self._slicer_dialog.document is document
+            or _same_document_file(self._slicer_dialog.document, document)
+        ):
+            return
+        self._slicer_dialog.close()
+        self._slicer_dialog = None
 
 
 Krita.instance().addExtension(PairedDepthBuilder(Krita.instance()))

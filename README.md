@@ -2,22 +2,25 @@
 
 A Krita Python plugin that turns artwork and grayscale depth maps into editable
 native Krita documents (`.kra`). Use paired images for a quick near/middle/far
-split, or a layer manifest to import parts and interactively extract depth
-ranges one group at a time.
-Created as a continuation of [this](https://github.com/shitagaki-lab/see-through) AI pipeline, which provides decent results from the box but for the sake of creation ready to rig v-tuber style avatars amount of layers is not sufficient.
-So the goal was to use depth masks that is generated and use them for further separation of art to smaller layers, and fill the gaps with [this](https://github.com/Acly/krita-ai-diffusion) AI tool
+split or interactively extract depth ranges one group at a time.
 
 Created as a continuation of [see-through](https://github.com/shitagaki-lab/see-through) AI pipeline, which provides decent results from the box but for the sake of creation ready to rig v-tuber style avatars amount of layers is not sufficient.
 So the goal was to use depth masks that is generated and use them for further separation of art to smaller layers, and fill the gaps with [krita ai diffusion](https://github.com/Acly/krita-ai-diffusion) tool.
 
-Uses the `.json` file generated during the process of splitting image to sort and arrange the layers according to the intended layer layout. without `.json` file you had to manually arrange layers.
+When available, a `.json` manifest generated during layer separation supplies
+the intended layer order and cropped image bounds. Paired artwork/depth files
+can also be imported without a manifest.
 
 ## Features
 
 - Builds Krita documents from artwork/depth-map pairs or a `*_layers.json`
   manifest.
-- Splits paired artwork into **Near**, **Middle**, and **Far** layers.
-- Creates an interactive **Depth Range Slicer** for manifest-based documents.
+- Creates an interactive **Depth Range Slicer** from paired images or a layer
+  manifest.
+- Can optionally split paired artwork into fixed **Near**, **Middle**, and
+  **Far** layers.
+- Can reopen the slicer on ready documents, migrate older plugin-generated
+  band documents, or guide layer mapping in other KRAs.
 - Previews matching depth values as a live Krita selection that can be refined
   with Krita's selection tools before extraction.
 - Provides shared Levels clamp and optional quantization controls for depth
@@ -64,6 +67,7 @@ shows the JSON-based import workflow.
 5. Find the commands under **Tools → Scripts**:
    - **Build Layered KRA from Artwork and Depth Maps**
    - **Build Layered KRA from Layer Manifest**
+   - **Open Depth Range Slicer for Active Document**
 
 ## Workflow A: Build from paired images
 
@@ -87,14 +91,40 @@ must match its artwork pair.
 
 1. Run **Build Layered KRA from Artwork and Depth Maps**.
 2. Choose the folder containing the pairs.
-3. Set the middle gray value and middle-band width.
+3. Keep **Open the interactive Depth Range Slicer** checked to create a
+   slicer-ready KRA. Uncheck it to create fixed depth bands instead; then set
+   the middle gray value and middle-band width.
 4. Choose where to save the `.kra` document.
 
 The largest input dimensions define the canvas; each pair is centered on it.
-Black represents near and white represents far. Pixels below the middle band
+Pairs are ordered alphabetically by artwork filename, with the first filename
+placed at the bottom of the layer stack. Interactive mode opens the slicer
+after saving. Each pair gets its own group with **Depth Map**, **Remaining
+Artwork**, and a hidden **Original Artwork (Backup)** layer. In fixed-band mode,
+black represents near and white represents far: pixels below the middle band
 go to **Near**, pixels in the band go to **Middle**, and pixels above it go to
-**Far**. Each pair gets its own group with the original artwork and depth map
-preserved as hidden layers.
+**Far**.
+
+## Reopen the slicer in an existing KRA
+
+Open or activate a KRA, then run **Tools → Scripts → Open Depth Range Slicer
+for Active Document**.
+
+- **Slicer-ready document:** the slicer opens immediately when a group already
+  contains **Remaining Artwork** and **Depth Map**. A backup layer is optional.
+- **Older plugin fixed-band document:** if groups contain **Original**, **Depth
+  Map**, **Near**, **Middle**, and **Far**, the plugin offers to prepare them.
+  It adds normalized copies for slicing, keeps the original layers, and hides
+  the old fixed-band layers to prevent overlap with the new remaining artwork.
+- **Other documents:** a setup dialog lets you map artwork and depth-map paint
+  layers. It automatically creates a new top-level group for each pair, adds
+  RGBA/U8 copies, and hides the selected inputs; the original pixels are retained.
+
+Cold-start setup is undoable and does not change the document if you cancel.
+After setup, save the KRA to keep the prepared groups. The original source
+files and JSON manifest are not required. A document needs an actual grayscale
+depth-map layer; if it has none, add one or use the paired-image import
+workflow.
 
 ## Workflow B: Import a layer manifest and slice by depth
 

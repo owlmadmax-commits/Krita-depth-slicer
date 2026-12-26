@@ -1,5 +1,6 @@
 # TODO
 
-- [ ] Allow opening the Depth Range Slicer manually for an already-created
+- [x] Allow opening the Depth Range Slicer manually for an already-created
   `.kra` document.
-- [ ] Fix KRA creation when no JSON manifest file is available. (no slicer window is opened, reversed import order)
+- [x] Fix KRA creation when no JSON manifest file is available (no slicer
+  window opened and incorrect layer order).
