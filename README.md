@@ -5,6 +5,11 @@ native Krita documents (`.kra`). Use paired images for a quick near/middle/far
 split, or a layer manifest to import parts and interactively extract depth
 ranges one group at a time.
 
+Created as a continuation of [see-through](https://github.com/shitagaki-lab/see-through) AI pipeline, which provides decent results from the box but for the sake of creation ready to rig v-tuber style avatars amount of layers is not sufficient.
+So the goal was to use depth masks that is generated and use them for further separation of art to smaller layers, and fill the gaps with [krita ai diffusion](https://github.com/Acly/krita-ai-diffusion) tool.
+
+Uses the `.json` file generated during the process of splitting image to sort and arrange the layers according to the intended layer layout. without `.json` file you had to manually arrange layers.
+
 ## Features
 
 - Builds Krita documents from artwork/depth-map pairs or a `*_layers.json`
